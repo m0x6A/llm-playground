@@ -1,7 +1,343 @@
 # Counter gives us an O(n) word-frequency table from the standard library.
-# numpy is the only external dependency — used for all matrix math.
+# PyTorch replaces NumPy for all tensor math and provides automatic
+# differentiation (autograd) — no manual backward pass needed.
 from collections import Counter
-import numpy as np
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# =============================================================================
+# Device selection
+# torch.cuda.is_available() returns True when CUDA *or* ROCm (via HIP) is
+# present.  If no GPU is found we fall back to CPU transparently — the rest
+# of the code never needs to change.
+# =============================================================================
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}"
+      + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
+
+# =============================================================================
+# Training corpus
+# Thirteen short sentences that share vocabulary so the model can learn
+# word co-occurrence patterns even at this toy scale.
+# =============================================================================
+corpus = [
+    "the cat sat on the mat",
+    "the doc sat on the rug",
+    "the cat slept",
+    "the dog slept",
+    "the cat and the dog are friends",
+    "the mat is on the floor",
+    "the rug is on the floor",
+    "the dog sat on the mat",
+    "the doc and the cat are friends",
+    "the cat is on the rug",
+    "the dog is on the floor",
+    "the mat and the rug are on the floor",
+    "the cat and the dog sat on the floor",
+]
+
+
+# =============================================================================
+# Step 1 — Tokenisation
+# Lowercase + split on whitespace.  Real models use sub-word algorithms
+# (BPE, WordPiece) but the principle is identical.
+# =============================================================================
+def tokenize(text: str) -> list[str]:
+    # Lowercase so "The" and "the" map to the same token.
+    return text.lower().split()
+
+# =============================================================================
+# Step 1.5 - BPE tokenisation (optional)
+# Custom BPE implementation.  Not used in this example since the corpus is small and
+# the simple whitespace tokenisation is sufficient, but included here for completeness.
+# ==============================================================================
+
+# merges 
+ 
+#bpe representation
+
+# =============================================================================
+# Step 2 — Vocabulary & lookup tables
+# The vocabulary maps every unique word to an integer ID.
+#   <PAD> (0) — padding placeholder for variable-length batches
+#   <UNK> (1) — any word not seen during training maps here
+# =============================================================================
+def build_vocab(token_lists: list[list[str]]):
+    counts = Counter(tok for seq in token_lists for tok in seq)
+    vocab = ["<PAD>", "<UNK>"] + sorted(counts.keys())
+    token_to_id = {tok: i for i, tok in enumerate(vocab)}
+    id_to_token = {i: tok for tok, i in token_to_id.items()}
+    return vocab, token_to_id, id_to_token
+
+
+# =============================================================================
+# Step 3 — Encoding (tokens → integer IDs)
+# Returns a 1-D LongTensor so it can be passed directly to nn.Embedding.
+# Unknown words silently map to <UNK>.
+# =============================================================================
+def encode(tokens: list[str], token_to_id: dict) -> torch.Tensor:
+    unk_id = token_to_id["<UNK>"]
+    ids = [token_to_id.get(t, unk_id) for t in tokens]
+    # LongTensor required by nn.Embedding; move straight to the target device.
+    return torch.tensor(ids, dtype=torch.long, device=device)
+
+
+# =============================================================================
+# Step 4 — Positional encoding (precomputed, stored as a buffer)
+# Self-attention has no built-in sense of order, so we add a fixed sinusoidal
+# vector to each embedding.  Formula from "Attention Is All You Need":
+#
+#   PE(pos, 2i)   = sin(pos / 10000^(2i/d_model))
+#   PE(pos, 2i+1) = cos(pos / 10000^(2i/d_model))
+#
+# Using sin for even dims and cos for odd dims gives every position a unique
+# fingerprint while being smooth enough for the model to generalise.
+# =============================================================================
+def make_positional_encoding(max_len: int, d_model: int) -> torch.Tensor:
+    pos   = torch.arange(max_len, dtype=torch.float).unsqueeze(1)   # (max_len, 1)
+    dim_i = torch.arange(d_model, dtype=torch.float).unsqueeze(0)   # (1, d_model)
+
+    # Frequency decreases geometrically — slow variation for small i,
+    # fast variation for large i, so every (position, dimension) pair is unique.
+    angle_rates = 1.0 / torch.pow(10000, (2 * (dim_i // 2)) / d_model)
+    angles = pos * angle_rates                                       # (max_len, d_model)
+
+    pe = torch.zeros(max_len, d_model)
+    pe[:, 0::2] = torch.sin(angles[:, 0::2])   # even dimensions → sine
+    pe[:, 1::2] = torch.cos(angles[:, 1::2])   # odd  dimensions → cosine
+    return pe  # shape (max_len, d_model)
+
+
+# =============================================================================
+# Step 5 — Transformer model (nn.Module)
+#
+# Wrapping everything in nn.Module gives us:
+#   • Automatic parameter registration (model.parameters() lists them all)
+#   • .to(device) moves every parameter to GPU/CPU in one call
+#   • autograd tracks every operation on Parameters so .backward() works
+#
+# Architecture (identical to the NumPy version):
+#   Embedding + positional encoding
+#   → Self-attention (causal mask) + residual
+#   → Feed-forward MLP (ReLU, 2× expansion) + residual
+#   → Linear head → logits over vocab
+# =============================================================================
+class TinyTransformer(nn.Module):
+    def __init__(self, vocab_size: int, d_model: int, ffn_hidden: int, max_len: int = 64):
+        super().__init__()
+
+        # --- Embedding table ---
+        # nn.Embedding is a learnable matrix of shape (vocab_size, d_model).
+        # Internally it does the same integer-index row lookup we wrote manually.
+        self.embedding = nn.Embedding(vocab_size, d_model, padding_idx=0)
+
+        # --- Positional encoding ---
+        # Not a learnable Parameter — registered as a buffer so it moves to
+        # the correct device with .to(device) but is excluded from optimiser.
+        pe = make_positional_encoding(max_len, d_model)
+        self.register_buffer("pe", pe)
+
+        # --- Attention projections ---
+        # nn.Linear(in, out, bias=False) is equivalent to x @ W.T.
+        # We use bias=False to match the NumPy version (Q/K/V had no bias).
+        self.W_Q = nn.Linear(d_model, d_model, bias=False)
+        self.W_K = nn.Linear(d_model, d_model, bias=False)
+        self.W_V = nn.Linear(d_model, d_model, bias=False)
+
+        # --- Feed-forward network ---
+        # Linear → ReLU → Linear.  Expansion ratio = ffn_hidden / d_model.
+        self.ff1 = nn.Linear(d_model, ffn_hidden)
+        self.ff2 = nn.Linear(ffn_hidden, d_model)
+
+        # --- Language model head ---
+        # Projects the final hidden state (d_model,) to one logit per vocab word.
+        self.lm_head = nn.Linear(d_model, vocab_size)
+
+    # --------------------------------------------------------------------------
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        """
+        ids  : LongTensor of shape (seq_len,)
+        returns: logits FloatTensor of shape (vocab_size,)  — scores for next token
+        """
+        seq_len = ids.shape[0]
+
+        # Step 4a: look up token embeddings  →  (seq_len, d_model)
+        x = self.embedding(ids)
+
+        # Step 4b: add positional encodings (slice pe to actual seq length)
+        # self.pe is on the same device as the model parameters.
+        x = x + self.pe[:seq_len]
+
+        # ------------------------------------------------------------------
+        # Step 6: Scaled dot-product self-attention
+        # ------------------------------------------------------------------
+        Q = self.W_Q(x)   # (seq_len, d_model)
+        K = self.W_K(x)
+        V = self.W_V(x)
+
+        dk = K.shape[-1]
+
+        # All pairwise scores: how much each token attends to every other.
+        # Shape: (seq_len, seq_len)
+        scores = Q @ K.T / dk ** 0.5
+
+        # Causal mask: positions above the diagonal are set to -inf so
+        # softmax drives them to 0 — token i cannot see token j > i.
+        # torch.triu with diagonal=1 selects the strict upper triangle.
+        causal_mask = torch.triu(
+            torch.full((seq_len, seq_len), float("-inf"), device=ids.device),
+            diagonal=1,
+        )
+        scores = scores + causal_mask
+
+        # Softmax over the key dimension: rows sum to 1.
+        # F.softmax is numerically stable (subtracts max internally).
+        attn_weights = F.softmax(scores, dim=-1)   # (seq_len, seq_len)
+
+        # Weighted mix of Value vectors — the attention output.
+        attn_out = attn_weights @ V                # (seq_len, d_model)
+
+        # Residual connection 1: preserves the original embedding signal.
+        x = x + attn_out
+
+        # ------------------------------------------------------------------
+        # Step 7: Position-wise feed-forward network
+        # ------------------------------------------------------------------
+        # F.relu is the ReLU activation — zeroes negative pre-activations.
+        h = F.relu(self.ff1(x))    # expand:   (seq_len, ffn_hidden)
+        ff_out = self.ff2(h)       # contract: (seq_len, d_model)
+
+        # Residual connection 2.
+        x = x + ff_out
+
+        # ------------------------------------------------------------------
+        # Step 9: Language model head — only the last position matters
+        # ------------------------------------------------------------------
+        # x[-1] is the final token's contextualised hidden state; it has
+        # attended to all previous tokens and summarises the whole prefix.
+        logits = self.lm_head(x[-1])   # (vocab_size,)
+        return logits
+
+
+# =============================================================================
+# Step 13 — Training loop
+#
+# Key differences from the NumPy version:
+#   • No manual backward pass — loss.backward() calls autograd.
+#   • torch.optim.Adam instead of plain SGD: Adam maintains per-parameter
+#     momentum and adapts the learning rate, converging much faster.
+#   • torch.nn.utils.clip_grad_norm_ clips after .backward() but before
+#     .step(), the standard PyTorch gradient-clipping idiom.
+#   • Everything (model, tensors) lives on `device` — GPU if available.
+# =============================================================================
+def train(model: TinyTransformer, examples: list, n_epochs: int = 500,
+          lr: float = 1e-3, clip: float = 1.0) -> None:
+
+    # Adam: adaptive moment estimation — adjusts lr per parameter using
+    # exponential moving averages of gradients and squared gradients.
+    optimiser = torch.optim.Adam(model.parameters(), lr=lr)
+
+    print(f"Training on {len(examples)} examples for {n_epochs} epochs "
+          f"(device: {device})...")
+
+    for epoch in range(1, n_epochs + 1):
+        total_loss = 0.0
+
+        # Shuffle example order each epoch to avoid memorising sequence.
+        perm = torch.randperm(len(examples))
+
+        for idx in perm.tolist():
+            input_ids, target_id = examples[idx]
+
+            # --- Forward pass ---
+            # autograd records every operation on tensors that require grad.
+            logits = model(input_ids)   # (vocab_size,)
+
+            # Cross-entropy loss = -log(softmax(logits)[target]).
+            # F.cross_entropy expects (N, C) or (C,) logits + scalar target.
+            loss = F.cross_entropy(logits.unsqueeze(0), target_id.unsqueeze(0))
+
+            # --- Backward pass ---
+            optimiser.zero_grad()   # clear gradients from previous step
+            loss.backward()         # compute ∂loss/∂param for every parameter
+
+            # Clip the global gradient norm to prevent exploding gradients.
+            torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
+
+            # --- Parameter update ---
+            optimiser.step()        # weight -= lr * adaptive_grad
+
+            total_loss += loss.item()
+
+        if epoch % 50 == 0:
+            print(f"  Epoch {epoch:4d}/{n_epochs}  avg loss: {total_loss/len(examples):.4f}")
+
+    print("Training complete.\n")
+
+
+# =============================================================================
+# Initialisation
+# =============================================================================
+
+# Tokenise corpus and build vocabulary.
+tokens_list = [tokenize(s) for s in corpus]
+vocab, token_to_id, id_to_token = build_vocab(tokens_list)
+
+# Hyperparameters.
+d_model    = 32   # hidden width — more capacity than the NumPy version
+ffn_hidden = 64   # FFN expansion (2× d_model)
+V          = len(vocab)
+
+# Seed for reproducibility.
+torch.manual_seed(0)
+
+# Instantiate model and move all parameters + buffers to the target device.
+model = TinyTransformer(V, d_model, ffn_hidden).to(device)
+
+print(f"Vocabulary size : {V}")
+print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
+
+# Build (input_ids, target_id) training pairs.
+# "the cat sat" →  ([the] → cat),  ([the, cat] → sat),  ([the, cat, sat] → on)
+examples = []
+for sentence_tokens in tokens_list:
+    ids_full = encode(sentence_tokens, token_to_id)
+    for t in range(1, len(ids_full)):
+        examples.append((ids_full[:t], ids_full[t]))
+
+# =============================================================================
+# Train
+# =============================================================================
+train(model, examples, n_epochs=500, lr=1e-3, clip=1.0)
+
+# =============================================================================
+# Inference — predict the next token for a user-supplied prefix
+# =============================================================================
+model.eval()   # disables dropout / batch-norm updates (good practice even
+               # though this tiny model has neither)
+
+default_prefix = "the cat sat on"
+user_input = input(f"Enter a prefix (default: \"{default_prefix}\"): ").strip()
+prefix = user_input if user_input else default_prefix
+
+# Encode, run forward pass (no gradient tracking needed at inference).
+ids = encode(tokenize(prefix), token_to_id)
+
+with torch.no_grad():
+    # torch.no_grad() skips building the autograd graph — faster and uses
+    # less memory when we only need the output, not gradients.
+    logits = model(ids)          # (vocab_size,)
+    probs  = F.softmax(logits, dim=-1)  # (vocab_size,)
+
+# Show top-3 predictions.
+top3 = torch.topk(probs, 3)
+print(f"\nPrefix: \"{prefix}\"")
+print("Top predictions:")
+for prob, tok_id in zip(top3.values.tolist(), top3.indices.tolist()):
+    print(f"  {id_to_token[tok_id]:<12s}  {prob*100:.1f}%")
+
 
 # =============================================================================
 # Training corpus
